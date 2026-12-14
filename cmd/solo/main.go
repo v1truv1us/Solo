@@ -167,6 +167,7 @@ func runTask(app *solo.App, args []string) error {
 		parent := ""
 		labels := []string{}
 		affected := []string{}
+		var scope []string
 		deps := []string{}
 		for i := 1; i < len(args); i++ {
 			switch args[i] {
@@ -188,6 +189,8 @@ func runTask(app *solo.App, args []string) error {
 				labels = splitCSV(val(args, &i))
 			case "--affected-files":
 				affected = splitCSV(val(args, &i))
+			case "--scope":
+				scope = append([]string{}, splitCSV(val(args, &i))...)
 			case "--deps":
 				deps = splitCSV(val(args, &i))
 			}
@@ -195,7 +198,7 @@ func runTask(app *solo.App, args []string) error {
 		resp, err := app.CreateTask(solo.CreateTaskInput{
 			Title: title, Type: typeVal, Priority: priority, Description: desc,
 			AcceptanceCriteria: ac, DefinitionOfDone: dod, ParentTask: parent,
-			Labels: labels, AffectedFiles: affected, Dependencies: deps,
+			Labels: labels, AffectedFiles: affected, ChangeScope: scope, Dependencies: deps,
 		})
 		if err != nil {
 			return err
@@ -246,6 +249,7 @@ func runTask(app *solo.App, args []string) error {
 		parent := ""
 		labels := []string{}
 		affected := []string{}
+		var scope []string
 		version := 0
 		for i := 2; i < len(args); i++ {
 			switch args[i] {
@@ -261,11 +265,13 @@ func runTask(app *solo.App, args []string) error {
 				labels = splitCSV(val(args, &i))
 			case "--affected-files":
 				affected = splitCSV(val(args, &i))
+			case "--scope":
+				scope = append([]string{}, splitCSV(val(args, &i))...)
 			case "--version":
 				version, _ = strconv.Atoi(val(args, &i))
 			}
 		}
-		resp, err := app.UpdateTask(taskID, title, description, priority, parent, labels, affected, version)
+		resp, err := app.UpdateTask(taskID, title, description, priority, parent, labels, affected, version, scope)
 		if err != nil {
 			return err
 		}
@@ -363,6 +369,25 @@ func runSession(app *solo.App, args []string) error {
 			}
 		}
 		resp, err := app.StartSession(taskID, worker, ttl, pid)
+		if err != nil {
+			return err
+		}
+		return writeOK(resp)
+	case "scope-add":
+		if len(args) < 2 {
+			return solo.ErrInvalidArgument("usage: solo session scope-add TASK --paths file,dir")
+		}
+		var paths []string
+		for i := 2; i < len(args); i++ {
+			switch args[i] {
+			case "--paths":
+				paths = append(paths, splitCSV(val(args, &i))...)
+			case "--json":
+			default:
+				return solo.ErrInvalidArgument("unknown scope-add flag: " + args[i])
+			}
+		}
+		resp, err := app.AddSessionScopes(args[1], paths)
 		if err != nil {
 			return err
 		}

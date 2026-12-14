@@ -21,7 +21,7 @@ type App struct{}
 func NewApp() *App { return &App{} }
 
 func (a *App) Init(machineID, skillScope, skillAgent string, installSkill bool) (map[string]any, error) {
-	root, err := discoverRepoRoot(".")
+	root, err := discoverLedgerRoot(".")
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +66,7 @@ func (a *App) Init(machineID, skillScope, skillAgent string, installSkill bool) 
 		"initialized":    !alreadyInitialized,
 		"database":       dbPath,
 		"machine_id":     machineID,
-		"schema_version": 3,
+		"schema_version": 5,
 	}
 	if installSkill {
 		path, err := installSoloSkill(root, skillScope, skillAgent)
@@ -82,7 +82,7 @@ func (a *App) Init(machineID, skillScope, skillAgent string, installSkill bool) 
 }
 
 func (a *App) withDB(op func(*sql.DB) (map[string]any, error)) (map[string]any, error) {
-	root, err := discoverRepoRoot(".")
+	root, err := discoverLedgerRoot(".")
 	if err != nil {
 		return nil, err
 	}
@@ -220,11 +220,11 @@ func writeAudit(ctx context.Context, tx sqlExecerContext, taskID, eventType, act
 
 func readTaskBasic(db *sql.DB, taskID string) (map[string]any, error) {
 	row := db.QueryRow(`SELECT id,title,description,type,status,priority,acceptance_criteria,definition_of_done,
-		affected_files,labels,parent_task,version,created_at,updated_at FROM tasks WHERE id=?`, taskID)
-	var id, title, description, typ, status, ac, dod, affectedJSON, labelsJSON, created, updated string
+		affected_files,labels,parent_task,version,created_at,updated_at,change_scope FROM tasks WHERE id=?`, taskID)
+	var id, title, description, typ, status, ac, dod, affectedJSON, labelsJSON, created, updated, scopeJSON string
 	var priority, version int
 	var parent sql.NullString
-	if err := row.Scan(&id, &title, &description, &typ, &status, &priority, &ac, &dod, &affectedJSON, &labelsJSON, &parent, &version, &created, &updated); err != nil {
+	if err := row.Scan(&id, &title, &description, &typ, &status, &priority, &ac, &dod, &affectedJSON, &labelsJSON, &parent, &version, &created, &updated, &scopeJSON); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, errTaskNotFound(taskID)
 		}
@@ -238,6 +238,10 @@ func readTaskBasic(db *sql.DB, taskID string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	scope, err := parseJSONList[string](scopeJSON)
+	if err != nil {
+		return nil, err
+	}
 	var parentVal any
 	if parent.Valid {
 		parentVal = parent.String
@@ -246,7 +250,7 @@ func readTaskBasic(db *sql.DB, taskID string) (map[string]any, error) {
 	return map[string]any{
 		"id": id, "title": title, "description": description, "type": typ, "status": status, "status_legacy": legacyTaskStatus(status),
 		"priority": priorityLabel(priority), "priority_value": priority, "acceptance_criteria": ac, "definition_of_done": dod,
-		"affected_files": affected, "labels": labels, "parent_task": parentVal,
+		"affected_files": affected, "change_scope": scope, "labels": labels, "parent_task": parentVal,
 		"version": version, "created_at": created, "updated_at": updated,
 	}, nil
 }

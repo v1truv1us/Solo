@@ -10,7 +10,7 @@ import (
 
 func (a *App) ListWorktrees() (map[string]any, error) {
 	return a.withDB(func(db *sql.DB) (map[string]any, error) {
-		repoRoot, _ := discoverRepoRoot(".")
+		repoRoot, _ := discoverLedgerRoot(".")
 		rows, err := db.Query(`SELECT path, task_id, branch_name, status, COALESCE(disk_usage_bytes, 0), created_at FROM worktrees ORDER BY created_at DESC`)
 		if err != nil {
 			return nil, err
@@ -41,7 +41,7 @@ func (a *App) InspectWorktree(taskID string) (map[string]any, error) {
 			}
 			return nil, err
 		}
-		repoRoot, err := discoverRepoRoot(".")
+		repoRoot, err := discoverLedgerRoot(".")
 		if err != nil {
 			return nil, err
 		}
@@ -58,7 +58,7 @@ func (a *App) InspectWorktree(taskID string) (map[string]any, error) {
 
 func (a *App) CleanupWorktrees(taskID string, force bool) (map[string]any, error) {
 	return a.withDB(func(db *sql.DB) (map[string]any, error) {
-		repoRoot, err := discoverRepoRoot(".")
+		repoRoot, err := discoverLedgerRoot(".")
 		if err != nil {
 			return nil, err
 		}
@@ -99,10 +99,10 @@ func (a *App) CleanupWorktrees(taskID string, force bool) (map[string]any, error
 			}
 			_ = deleteBranch(repoRoot, branch, force)
 			ctx := context.Background()
-		if err := withImmediateTx(ctx, db, func(conn *sql.Conn) error {
-			_, err := conn.ExecContext(ctx, `DELETE FROM worktrees WHERE path=? AND status IN ('active','cleanup_pending')`, path)
-			return err
-		}); err != nil {
+			if err := withImmediateTx(ctx, db, func(conn *sql.Conn) error {
+				_, err := conn.ExecContext(ctx, `DELETE FROM worktrees WHERE path=? AND status IN ('active','cleanup_pending')`, path)
+				return err
+			}); err != nil {
 				skipped = append(skipped, map[string]any{"task_id": tID, "path": path, "reason": err.Error()})
 				continue
 			}

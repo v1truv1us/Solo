@@ -33,7 +33,7 @@ type MetricsSnapshot struct {
 
 func (a *App) CollectMetrics() (MetricsSnapshot, error) {
 	return a.withDBMetrics(func(db *sql.DB) (MetricsSnapshot, error) {
-		root, err := discoverRepoRoot(".")
+		root, err := discoverLedgerRoot(".")
 		if err != nil {
 			return MetricsSnapshot{}, err
 		}
@@ -315,7 +315,7 @@ func defaultLocalAddr(addr string) string {
 
 func (a *App) RunDashboard(addr string) error {
 	addr = defaultLocalAddr(addr)
-	root, err := discoverRepoRoot(".")
+	root, err := discoverLedgerRoot(".")
 	if err != nil {
 		return err
 	}
@@ -337,7 +337,7 @@ func (a *App) RunDashboard(addr string) error {
 }
 
 func (a *App) withDBMetrics(op func(*sql.DB) (MetricsSnapshot, error)) (MetricsSnapshot, error) {
-	root, err := discoverRepoRoot(".")
+	root, err := discoverLedgerRoot(".")
 	if err != nil {
 		return MetricsSnapshot{}, err
 	}

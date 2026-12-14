@@ -133,6 +133,7 @@ Solo preserves coordination state across agent sessions.
 
 - **Local task tracker** — create, prioritize, and manage work items
 - **Reservation locking** — atomic ownership guarantees via Optimistic Concurrency Control
+- **Change scopes** — reserve file and directory prefixes across different tasks; check actual Git changes before completion or handoff
 - **Session history** — full audit trail of every work attempt
 - **Structured handoffs** — machine-readable transfer packages with summary + remaining work
 - **Git worktree isolation** — each task gets its own working directory
@@ -143,6 +144,24 @@ Solo preserves coordination state across agent sessions.
 - **Read-only web dashboard** — optional live UI + `/metrics` endpoint for Grafana/Prometheus
 
 ---
+
+## Coordinate overlapping work
+
+Use the project backlog for durable work; agents can still keep local checklists
+for their own sessions. For code changes, declare the intended file or directory
+scope before marking an item ready:
+
+```bash
+solo task create --title "Refine the audit output" --scope internal/solo/audit.go,docs/audit
+solo task ready T-1 --version 1
+solo session start T-1 --worker claude-code
+solo session scope-add T-1 --paths internal/solo/audit_test.go
+```
+
+A different agent can claim another ready task if its declared scope does not
+overlap. Linked worktrees share the main checkout's Solo ledger. See the
+[CLI reference](CLI_REFERENCE.md#change-scopes) for scope checks and limits, and
+[AGENTS.md](AGENTS.md) for contributing to Solo using Solo.
 
 ## Philosophy
 

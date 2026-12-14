@@ -42,7 +42,7 @@ func (a *App) StartSession(taskID, worker string, ttl, pid int) (map[string]any,
 		worktreeDir := configString(db, "worktree_dir", ".solo/worktrees")
 		baseRef := configString(db, "base_ref", "origin/main")
 		maxWorktrees := configInt(db, "max_worktrees", 5)
-		repoRoot, err := discoverRepoRoot(".")
+		repoRoot, err := discoverLedgerRoot(".")
 		if err != nil {
 			return nil, err
 		}
@@ -59,19 +59,14 @@ func (a *App) StartSession(taskID, worker string, ttl, pid int) (map[string]any,
 		startCommitSHA := getRefSHA(repoRoot, "HEAD")
 		var taskVersion int
 		var inProgressVersion int
-		var expiresAt string
+		var expiresAt, handoffID string
+		var reuseWorktree bool
+		var baseCommitSHA string
 		activeStored := taskStatusForWrite(db, "active")
 
 		if err := withImmediateTx(ctx, db, func(conn *sql.Conn) error {
-			var activeSlots int
-			if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM worktrees WHERE status IN ('active','cleanup_pending')`).Scan(&activeSlots); err != nil {
-				return err
-			}
-			if activeSlots >= maxWorktrees {
-				return errWorktreeLimitExceeded(maxWorktrees)
-			}
-			var currentStatus string
-			if err := conn.QueryRowContext(ctx, `SELECT status, version FROM tasks WHERE id=?`, taskID).Scan(&currentStatus, &taskVersion); err != nil {
+			var currentStatus, affectedJSON string
+			if err := conn.QueryRowContext(ctx, `SELECT status, version, change_scope FROM tasks WHERE id=?`, taskID).Scan(&currentStatus, &taskVersion, &affectedJSON); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return errTaskNotFound(taskID)
 				}
@@ -80,10 +75,44 @@ func (a *App) StartSession(taskID, worker string, ttl, pid int) (map[string]any,
 			if currentStatus != "ready" {
 				return errTaskNotReady(currentStatus)
 			}
+			scopes, err := parseJSONList[string](affectedJSON)
+			if err != nil {
+				return err
+			}
+			if err := checkScopeConflict(ctx, conn, taskID, scopes); err != nil {
+				return err
+			}
 			var lockedWorker sql.NullString
-			_ = conn.QueryRowContext(ctx, `SELECT to_worker FROM handoffs WHERE task_id=? AND status='pending' ORDER BY created_at DESC LIMIT 1`, taskID).Scan(&lockedWorker)
+			handoffErr := conn.QueryRowContext(ctx, `SELECT id,to_worker FROM handoffs WHERE task_id=? AND status='pending' ORDER BY created_at DESC LIMIT 1`, taskID).Scan(&handoffID, &lockedWorker)
+			if handoffErr != nil && !errors.Is(handoffErr, sql.ErrNoRows) {
+				return handoffErr
+			}
 			if lockedWorker.Valid && strings.TrimSpace(lockedWorker.String) != "" && lockedWorker.String != worker {
 				return errHandoffLocked()
+			}
+			var recordedBranch string
+			werr := conn.QueryRowContext(ctx, `SELECT branch_name,COALESCE(base_commit_sha,'') FROM worktrees WHERE path=? AND task_id=? AND status='active'`, worktreePath, taskID).Scan(&recordedBranch, &baseCommitSHA)
+			if werr == nil {
+				currentBranch, _, branchErr := gitRun(worktreePath, "symbolic-ref", "--short", "HEAD")
+				ledger, ledgerErr := discoverLedgerRoot(worktreePath)
+				if ledgerErr != nil || ledger != repoRoot || branchErr != nil || currentBranch != recordedBranch || branch != recordedBranch || baseCommitSHA == "" {
+					return errWorktreeError("Recorded worktree no longer matches this task; inspect it before retrying.")
+				}
+				startCommitSHA = getRefSHA(worktreePath, "HEAD")
+				reuseWorktree = true
+			} else if !errors.Is(werr, sql.ErrNoRows) {
+				return werr
+			}
+			if !reuseWorktree {
+				var activeSlots int
+				if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM worktrees WHERE status IN ('active','cleanup_pending')`).Scan(&activeSlots); err != nil {
+					return err
+				}
+				if activeSlots >= maxWorktrees {
+					return errWorktreeLimitExceeded(maxWorktrees)
+				}
+
+				baseCommitSHA = getRefSHA(repoRoot, baseRef)
 			}
 			if _, err := conn.ExecContext(ctx, `INSERT INTO reservations (id, task_id, worker_id, expires_at, ttl_sec, machine_id, token)
 				VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now', ?), ?, ?, ?)`, resID, taskID, worker, sqlTimeAddSeconds(ttl), ttl, machineID, reservationToken); err != nil {
@@ -95,24 +124,25 @@ func (a *App) StartSession(taskID, worker string, ttl, pid int) (map[string]any,
 			if err := conn.QueryRowContext(ctx, `SELECT expires_at FROM reservations WHERE id=?`, resID).Scan(&expiresAt); err != nil {
 				return err
 			}
-				var pidVal any
+			var pidVal any
 			if pid > 0 {
 				pidVal = pid
 			}
 			if _, err := conn.ExecContext(ctx, `INSERT INTO sessions (id, task_id, reservation_id, worker_id, agent_pid, start_commit_sha) VALUES (?, ?, ?, ?, ?, ?)`, sessionID, taskID, resID, worker, pidVal, startCommitSHA); err != nil {
 				return err
 			}
-			baseCommitSHA := getRefSHA(repoRoot, baseRef)
-			var baseCommitSHAVal any
-			if baseCommitSHA != "" {
-				baseCommitSHAVal = baseCommitSHA
-			}
-			if _, err := conn.ExecContext(ctx, `INSERT INTO worktrees (path, task_id, branch_name, base_ref, base_commit_sha, status)
-				VALUES (?, ?, ?, ?, ?, 'cleanup_pending')`, worktreePath, taskID, branch, baseRef, baseCommitSHAVal); err != nil {
-				if strings.Contains(strings.ToLower(err.Error()), "unique") {
-					return errWorktreeExists(worktreePath)
+			if !reuseWorktree {
+				var baseCommitSHAVal any
+				if baseCommitSHA != "" {
+					baseCommitSHAVal = baseCommitSHA
 				}
-				return err
+				if _, err := conn.ExecContext(ctx, `INSERT INTO worktrees (path, task_id, branch_name, base_ref, base_commit_sha, status)
+				VALUES (?, ?, ?, ?, ?, 'cleanup_pending')`, worktreePath, taskID, branch, baseRef, baseCommitSHAVal); err != nil {
+					if strings.Contains(strings.ToLower(err.Error()), "unique") {
+						return errWorktreeExists(worktreePath)
+					}
+					return err
+				}
 			}
 			res, err := conn.ExecContext(ctx, `UPDATE tasks SET status=?, version=version+1, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND version=?`, activeStored, taskID, taskVersion)
 			if err != nil {
@@ -132,9 +162,16 @@ func (a *App) StartSession(taskID, worker string, ttl, pid int) (map[string]any,
 			_ = a.compensateStartFailure(db, taskID, sessionID, resID, worktreePath, inProgressVersion)
 			return nil, err
 		}
-		if err := createWorktree(repoRoot, worktreePath, branch, baseRef); err != nil {
-			_ = a.compensateStartFailure(db, taskID, sessionID, resID, worktreePath, inProgressVersion)
-			return nil, err
+		if !reuseWorktree {
+			// Create from the exact commit recorded for the scope check.
+			if baseCommitSHA == "" {
+				_ = a.compensateStartFailure(db, taskID, sessionID, resID, worktreePath, inProgressVersion)
+				return nil, errBaseRefNotFound(baseRef)
+			}
+			if err := createWorktree(repoRoot, worktreePath, branch, baseCommitSHA); err != nil {
+				_ = a.compensateStartFailure(db, taskID, sessionID, resID, worktreePath, inProgressVersion)
+				return nil, err
+			}
 		}
 		if err := withImmediateTx(ctx, db, func(conn *sql.Conn) error {
 			_, err := conn.ExecContext(ctx, `UPDATE worktrees SET status='active' WHERE path=? AND task_id=?`, worktreePath, taskID)
@@ -147,10 +184,16 @@ func (a *App) StartSession(taskID, worker string, ttl, pid int) (map[string]any,
 			if _, err := conn.ExecContext(ctx, `UPDATE reservations SET worktree_path=? WHERE id=?`, worktreePath, resID); err != nil {
 				return err
 			}
+			if handoffID != "" {
+				_, err = conn.ExecContext(ctx, `UPDATE handoffs SET status='accepted',accepted_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND status='pending'`, handoffID)
+				return err
+			}
 			return nil
 		}); err != nil {
-			_ = removeWorktree(repoRoot, worktreePath, true)
-			_ = deleteBranch(repoRoot, branch, true)
+			if !reuseWorktree {
+				_ = removeWorktree(repoRoot, worktreePath, true)
+				_ = deleteBranch(repoRoot, branch, true)
+			}
 			_ = a.compensateStartFailure(db, taskID, sessionID, resID, worktreePath, inProgressVersion)
 			return nil, err
 		}
@@ -203,11 +246,30 @@ func (a *App) EndSession(taskID, result, notes string, commits, files []string, 
 		repoRoot, _ := discoverRepoRoot(".")
 		endCommitSHA := getRefSHA(repoRoot, "HEAD")
 		if err := withImmediateTx(ctx, db, func(conn *sql.Conn) error {
-			if err := conn.QueryRowContext(ctx, `SELECT s.id, s.reservation_id, t.version FROM sessions s JOIN tasks t ON t.id=s.task_id WHERE s.task_id=? AND s.ended_at IS NULL`, taskID).Scan(&sessionID, &reservationID, &currentVersion); err != nil {
+			var affectedJSON, sessionTree, base string
+			if err := conn.QueryRowContext(ctx, `SELECT s.id,s.reservation_id,t.version,t.change_scope,COALESCE(s.worktree_path,''),COALESCE(w.base_commit_sha,'')
+				FROM sessions s JOIN tasks t ON t.id=s.task_id LEFT JOIN worktrees w ON w.path=s.worktree_path
+				WHERE s.task_id=? AND s.ended_at IS NULL`, taskID).Scan(&sessionID, &reservationID, &currentVersion, &affectedJSON, &sessionTree, &base); err != nil {
 				if err == sql.ErrNoRows {
 					return errNoActiveSession(taskID)
 				}
 				return err
+			}
+			if result == "completed" {
+				scopes, err := parseJSONList[string](affectedJSON)
+				if err != nil {
+					return err
+				}
+				actual, err := verifyScopeChanges(sessionTree, base, scopes)
+				if err != nil {
+					return err
+				}
+				if len(scopes) > 0 {
+					files = actual
+				}
+			}
+			if sessionTree != "" {
+				endCommitSHA = getRefSHA(sessionTree, "HEAD")
 			}
 			res, err := conn.ExecContext(ctx, `UPDATE sessions SET ended_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'), result=?, notes=?, commits=?, files_changed=?, end_commit_sha=? WHERE id=? AND ended_at IS NULL`, result, notes, mustJSON(decodeCommitShas(commits)), mustJSON(files), endCommitSHA, sessionID)
 			if err != nil {

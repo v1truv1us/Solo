@@ -37,7 +37,7 @@ Use `--skill-scope environment` or `--skill-scope agent --agent <name>` when you
 Create work in Solo before you code.
 
 ```bash
-solo task create --title "<planned task>" --priority high --json
+solo task create --title "<planned task>" --scope path/to/file,path/to/dir --priority high --json
 solo task show T-12 --json
 solo task ready T-12 --version <task.version> --json
 ```
@@ -66,6 +66,8 @@ Read these fields from the response:
 - `context`
 
 All file edits, tests, commits, and diffs should happen inside `worktree_path`.
+Linked worktrees use the main checkout’s ledger. If work expands, reserve the
+new paths first with `solo session scope-add T-12 --paths path/to/file --json`.
 
 ## Inspect
 
@@ -160,6 +162,8 @@ Handle these error codes first:
 
 - `TASK_NOT_READY`
 - `TASK_LOCKED`
+- `SCOPE_CONFLICT`: coordinate with the named task owner or choose non-overlapping work.
+- `OUT_OF_SCOPE_CHANGES`: move unrelated changes out of the worktree or reserve a safe scope expansion.
 - `HANDOFF_LOCKED`
 - `VERSION_CONFLICT`
 - `WORKTREE_ERROR`

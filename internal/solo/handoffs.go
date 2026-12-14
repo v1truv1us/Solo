@@ -15,17 +15,28 @@ func (a *App) CreateHandoff(taskID, summary, remaining, to string, files []strin
 		ctx := context.Background()
 		handoffID := randomID()
 		var sessionID, reservationID, worker string
-		var sessionCommits string
+		var sessionCommits, affectedJSON, sessionTree, base string
 		worktreeStatus := "clean"
 		var version int
 		if err := withImmediateTx(ctx, db, func(conn *sql.Conn) error {
-			if err := conn.QueryRowContext(ctx, `SELECT s.id, s.reservation_id, s.worker_id, t.version
-				FROM sessions s JOIN tasks t ON t.id=s.task_id
-				WHERE s.task_id=? AND s.ended_at IS NULL`, taskID).Scan(&sessionID, &reservationID, &worker, &version); err != nil {
+			if err := conn.QueryRowContext(ctx, `SELECT s.id,s.reservation_id,s.worker_id,t.version,t.change_scope,COALESCE(s.worktree_path,''),COALESCE(w.base_commit_sha,'')
+				FROM sessions s JOIN tasks t ON t.id=s.task_id LEFT JOIN worktrees w ON w.path=s.worktree_path
+				WHERE s.task_id=? AND s.ended_at IS NULL`, taskID).Scan(&sessionID, &reservationID, &worker, &version, &affectedJSON, &sessionTree, &base); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return errNoActiveSession(taskID)
 				}
 				return err
+			}
+			scopes, err := parseJSONList[string](affectedJSON)
+			if err != nil {
+				return err
+			}
+			actual, err := verifyScopeChanges(sessionTree, base, scopes)
+			if err != nil {
+				return err
+			}
+			if len(scopes) > 0 {
+				files = actual
 			}
 			res, err := conn.ExecContext(ctx, `UPDATE sessions SET ended_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'), result='handoff' WHERE id=? AND ended_at IS NULL`, sessionID)
 			if err != nil {
@@ -50,7 +61,7 @@ func (a *App) CreateHandoff(taskID, summary, remaining, to string, files []strin
 			var worktreePath sql.NullString
 			_ = conn.QueryRowContext(ctx, `SELECT worktree_path FROM reservations WHERE id=?`, reservationID).Scan(&worktreePath)
 			if worktreePath.Valid {
-				repoRoot, _ := discoverRepoRoot(".")
+				repoRoot, _ := discoverLedgerRoot(".")
 				if st, _, err := worktreeGitStatus(repoRoot, worktreePath.String); err == nil {
 					worktreeStatus = st
 				}

@@ -3,6 +3,7 @@ package solo
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strings"
 )
 
@@ -24,6 +25,7 @@ type CreateTaskInput struct {
 	AcceptanceCriteria string
 	DefinitionOfDone   string
 	AffectedFiles      []string
+	ChangeScope        []string
 	Labels             []string
 	ParentTask         string
 	Dependencies       []string
@@ -33,6 +35,11 @@ func (a *App) CreateTask(in CreateTaskInput) (map[string]any, error) {
 	if strings.TrimSpace(in.Title) == "" {
 		return nil, ErrInvalidArgument("title is required")
 	}
+	scopes, err := normalizeScopes(in.ChangeScope)
+	if err != nil {
+		return nil, err
+	}
+	in.ChangeScope = scopes
 	if in.Type == "" {
 		in.Type = "task"
 	}
@@ -53,9 +60,9 @@ func (a *App) CreateTask(in CreateTaskInput) (map[string]any, error) {
 			if strings.TrimSpace(in.ParentTask) != "" {
 				parent = in.ParentTask
 			}
-			if _, err := conn.ExecContext(ctx, `INSERT INTO tasks (id, title, description, type, priority, acceptance_criteria, definition_of_done, affected_files, labels, parent_task)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				taskID, in.Title, in.Description, in.Type, in.Priority, in.AcceptanceCriteria, in.DefinitionOfDone, affected, labels, parent); err != nil {
+			if _, err := conn.ExecContext(ctx, `INSERT INTO tasks (id, title, description, type, priority, acceptance_criteria, definition_of_done, affected_files, labels, parent_task, change_scope)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				taskID, in.Title, in.Description, in.Type, in.Priority, in.AcceptanceCriteria, in.DefinitionOfDone, affected, labels, parent, mustJSON(scopes)); err != nil {
 				return err
 			}
 			for _, dep := range in.Dependencies {
@@ -117,7 +124,7 @@ func (a *App) ListTasks(status, label string, available bool, limit, offset int)
 		offset = 0
 	}
 	return a.withDB(func(db *sql.DB) (map[string]any, error) {
-		query := `SELECT t.id,t.title,t.type,t.status,t.priority,t.labels,t.version,t.updated_at
+		query := `SELECT t.id,t.title,t.type,t.status,t.priority,t.labels,t.version,t.updated_at,t.change_scope
 		FROM tasks t WHERE 1=1`
 		args := []any{}
 		if status != "" {
@@ -125,7 +132,7 @@ func (a *App) ListTasks(status, label string, available bool, limit, offset int)
 			args = append(args, status)
 		}
 		if available {
-			query += ` AND t.status='ready' AND NOT EXISTS (SELECT 1 FROM reservations r WHERE r.task_id=t.id AND r.active=1)`
+			query += ` AND t.status='ready' AND NOT EXISTS (SELECT 1 FROM reservations r WHERE r.task_id=t.id AND r.active=1) AND NOT EXISTS (SELECT 1 FROM reservations r ` + fmt.Sprintf(scopeJoin, "t.change_scope", "t.id") + ")"
 		}
 		if label != "" {
 			query += ` AND EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value=?)`
@@ -140,19 +147,23 @@ func (a *App) ListTasks(status, label string, available bool, limit, offset int)
 		defer rows.Close()
 		tasks := make([]map[string]any, 0)
 		for rows.Next() {
-			var id, title, typ, st, labelsJSON, updated string
+			var id, title, typ, st, labelsJSON, updated, scopeJSON string
 			var p, v int
-			if err := rows.Scan(&id, &title, &typ, &st, &p, &labelsJSON, &v, &updated); err != nil {
+			if err := rows.Scan(&id, &title, &typ, &st, &p, &labelsJSON, &v, &updated, &scopeJSON); err != nil {
 				return nil, err
 			}
 			labels, err := parseJSONList[string](labelsJSON)
 			if err != nil {
 				return nil, err
 			}
+			scope, err := parseJSONList[string](scopeJSON)
+			if err != nil {
+				return nil, err
+			}
 			st = canonicalTaskStatus(st)
 			tasks = append(tasks, map[string]any{
 				"id": id, "title": title, "type": typ, "status": st, "status_legacy": legacyTaskStatus(st),
-				"priority": priorityLabel(p), "priority_value": p, "labels": labels, "version": v, "updated_at": updated,
+				"priority": priorityLabel(p), "priority_value": p, "labels": labels, "version": v, "updated_at": updated, "change_scope": scope,
 			})
 		}
 		countQ := `SELECT COUNT(*) FROM tasks t WHERE 1=1`
@@ -162,7 +173,7 @@ func (a *App) ListTasks(status, label string, available bool, limit, offset int)
 			countArgs = append(countArgs, status)
 		}
 		if available {
-			countQ += ` AND t.status='ready' AND NOT EXISTS (SELECT 1 FROM reservations r WHERE r.task_id=t.id AND r.active=1)`
+			countQ += ` AND t.status='ready' AND NOT EXISTS (SELECT 1 FROM reservations r WHERE r.task_id=t.id AND r.active=1) AND NOT EXISTS (SELECT 1 FROM reservations r ` + fmt.Sprintf(scopeJoin, "t.change_scope", "t.id") + ")"
 		}
 		if label != "" {
 			countQ += ` AND EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value=?)`
@@ -408,9 +419,17 @@ func (a *App) TaskTree(taskID string) (map[string]any, error) {
 	})
 }
 
-func (a *App) UpdateTask(taskID, title, description, priority, parent string, labels, affectedFiles []string, expectedVersion int) (map[string]any, error) {
+func (a *App) UpdateTask(taskID, title, description, priority, parent string, labels, affectedFiles []string, expectedVersion int, changeScope ...[]string) (map[string]any, error) {
 	if expectedVersion <= 0 {
 		return nil, ErrInvalidArgument("--version is required")
+	}
+	var scopes []string
+	if len(changeScope) > 0 && changeScope[0] != nil {
+		var err error
+		scopes, err = normalizeScopes(changeScope[0])
+		if err != nil {
+			return nil, err
+		}
 	}
 	return a.withDB(func(db *sql.DB) (map[string]any, error) {
 		ctx := context.Background()
@@ -460,6 +479,10 @@ func (a *App) UpdateTask(taskID, title, description, priority, parent string, la
 			if len(affectedFiles) > 0 {
 				updates = append(updates, "affected_files = ?")
 				args = append(args, mustJSON(affectedFiles))
+			}
+			if scopes != nil {
+				updates = append(updates, "change_scope = ?")
+				args = append(args, mustJSON(scopes))
 			}
 			args = append(args, taskID, expectedVersion)
 			query := `UPDATE tasks SET ` + strings.Join(updates, ", ") + ` WHERE id = ? AND version = ?`

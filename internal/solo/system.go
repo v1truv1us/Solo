@@ -14,7 +14,7 @@ import (
 
 func (a *App) Health() (map[string]any, error) {
 	return a.withDB(func(db *sql.DB) (map[string]any, error) {
-		root, err := discoverRepoRoot(".")
+		root, err := discoverLedgerRoot(".")
 		if err != nil {
 			return nil, err
 		}
@@ -98,7 +98,7 @@ func (a *App) RecoverTask(taskID string, expectedVersion int) (map[string]any, e
 	}
 	return a.withDB(func(db *sql.DB) (map[string]any, error) {
 		ctx := context.Background()
-		repoRoot, _ := discoverRepoRoot(".")
+		repoRoot, _ := discoverLedgerRoot(".")
 		var prevStatus string
 		var endedSession any
 		var releasedReservation any
@@ -257,7 +257,7 @@ func (a *App) buildContextBundle(db *sql.DB, taskID string, maxTokens int) (map[
 	var worktree any
 	var path, branch, baseRef, status string
 	if err := db.QueryRow(`SELECT path, branch_name, base_ref, status FROM worktrees WHERE task_id=? AND status='active' ORDER BY created_at DESC LIMIT 1`, taskID).Scan(&path, &branch, &baseRef, &status); err == nil {
-		repoRoot, _ := discoverRepoRoot(".")
+		repoRoot, _ := discoverLedgerRoot(".")
 		worktree = map[string]any{"path": relOrSelf(repoRoot, path), "branch": branch, "base_ref": baseRef, "status": status}
 	}
 

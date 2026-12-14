@@ -312,13 +312,38 @@ Useful if automatic recovery during normal invocations hasn't run yet and you ne
 
 ## Session Commands
 
+### Change scopes
+
+Use `solo task create --scope file,dir` or
+`solo task update TASK --scope file,dir --version VERSION` while the task is
+unclaimed. Paths are repo-relative, slash-separated, and literal; do not use
+globs. `change_scope` is the declared reservation. `affected_files` is separate
+metadata, including observed files collected across sessions.
+
+Two active scoped tasks cannot reserve the same path or a parent/child path.
+Claim checks are atomic across processes, and `task list --available` hides
+conflicting tasks until their reservation is released. The task remains
+`ready`; the conflict is temporary. Use `solo session scope-add TASK --paths file,dir`
+to expand an active task's scope before editing. Overlap returns
+`SCOPE_CONFLICT` with the conflicting task ID, worker, and path; no existing
+claim is changed.
+
+Completion and handoff check the worktree's net committed changes against
+its original base, plus staged, unstaged, and untracked non-ignored files.
+Out-of-scope changes return `OUT_OF_SCOPE_CHANGES` without releasing the
+reservation. A handoff can resume in the same worktree, including its local
+changes, when its recipient claims the task. Scopes only coordinate active
+local sessions that declare them. Unscoped legacy tasks still work but do not
+get cross-task protection. Scopes do not enforce filesystem access, replace a
+sandbox, coordinate different machines, or guarantee mergeability.
+
 ### `solo session start`
 
 Start a work session on a task. Atomically:
 
 1. Checks task is available (status: `ready`, no active reservation)
-2. Creates reservation
-3. Creates git worktree
+2. Checks declared scope against active reservations and creates the reservation
+3. Creates or reuses the task’s git worktree
 4. Creates session record
 5. Assembles and returns context bundle
 
@@ -347,7 +372,8 @@ solo session start T-142 --worker claude-code --json
 ```
 
 **Errors:**
-- `RESERVATION_CONFLICT` — task is already reserved by another session
+- `TASK_LOCKED` — task already has an active reservation
+- `SCOPE_CONFLICT` — another task reserved an overlapping path
 - `TASK_NOT_READY` — task status is not `ready`
 - `WORKTREE_ERROR` — failed to create git worktree
 

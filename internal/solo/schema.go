@@ -182,6 +182,17 @@ func applySchema(db *sql.DB) error {
 			_, _ = conn.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN end_commit_sha TEXT`)
 		}
 		_, _ = conn.ExecContext(ctx, `INSERT OR IGNORE INTO schema_version (version, description) VALUES (4, 'Add start/end commit SHA to sessions')`)
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name='change_scope'`).Scan(&colCount); err != nil {
+			return err
+		}
+		if colCount == 0 {
+			if _, err := conn.ExecContext(ctx, `ALTER TABLE tasks ADD COLUMN change_scope TEXT NOT NULL DEFAULT '[]'`); err != nil {
+				return err
+			}
+		}
+		if _, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO schema_version (version, description) VALUES (5, 'Task change scopes')`); err != nil {
+			return err
+		}
 		return nil
 	})
 }
